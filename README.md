@@ -6,6 +6,11 @@ Daymark is a free, open-source work diary you can talk to. Speak or type what ha
 
 Built for **Netlify Unwrapped, Week 2: Work tools or year in review**. MIT licensed: self-host it, fork it, sell a hosted version of it.
 
+![Today: a saved entry with the AI reflection](docs/screenshot-today.jpg)
+![Ask: a question answered from your own diary](docs/screenshot-ask.jpg)
+
+**Live:** https://daymark-unwrapped.netlify.app
+
 ## What it does
 | | |
 |---|---|

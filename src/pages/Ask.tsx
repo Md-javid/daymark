@@ -71,7 +71,7 @@ export function Ask() {
     <main className="page ask" id="main">
       <h1>Ask</h1>
       <p className="intro">
-        Ask anything about your own record. Answers come only from what you logged{entries.size ? `, ${entries.size} lines in the last year` : ''}.
+        Ask anything about your own record. Answers come only from what you logged{entries.size ? `, ${entries.size} ${entries.size === 1 ? 'line' : 'lines'} in the last year` : ''}.
       </p>
 
       {items.length === 0 && (
