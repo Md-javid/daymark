@@ -551,14 +551,22 @@ async function transcribeRoute(req: Request) {
   const audio = Buffer.from(await req.arrayBuffer());
   if (audio.length < 2000) throw new HttpError(400, 'That recording was too short to hear.');
   if (audio.length > 4_500_000) throw new HttpError(413, 'Recordings can be up to about 2 minutes. Say it in two parts.');
-  const recent = await db()`SELECT body FROM entries WHERE person_id = ${p.id} ORDER BY day DESC LIMIT 12`;
-  const hints = [p.name, ...recent.map((r) => String(r.body).slice(0, 80))].filter(Boolean);
+  // Names and terms the person actually uses help the model spell them right.
+  const [recent, mates] = await Promise.all([
+    db()`SELECT body FROM entries WHERE person_id = ${p.id} ORDER BY day DESC LIMIT 6`,
+    db()`SELECT DISTINCT p2.name FROM team_members a JOIN team_members b ON b.team_id = a.team_id JOIN people p2 ON p2.id = b.person_id WHERE a.person_id = ${p.id} AND p2.name <> '' LIMIT 12`,
+  ]);
+  const caps = new Set<string>();
+  for (const r of recent) for (const w of String(r.body).match(/\b[A-Z][A-Za-z0-9+#.-]{2,}\b/g) ?? []) caps.add(w);
+  const hints = [p.name, ...mates.map((m) => String(m.name)), ...caps].filter(Boolean).slice(0, 30);
   try {
     const { transcribe } = await import('../../server/transcribe.ts');
-    const text = await transcribe(audio, type === 'audio/x-wav' || type === 'audio/wave' ? 'audio/wav' : type, hints);
+    const started = Date.now();
+    const text = await transcribe(audio, type === 'audio/x-wav' || type === 'audio/wave' ? 'audio/wav' : type, hints, req.headers.get('x-transcribe-model') ?? undefined);
+    const ms = Date.now() - started;
     if (text === null) return json({ error: 'Server transcription is not connected.', code: 'voice_unavailable' }, 503);
     if (!text) return json({ error: 'I could not hear any speech in that recording. Try again a little closer to the mic.', code: 'no_speech' }, 422);
-    return json({ text });
+    return json({ text, ms });
   } catch (e) {
     console.error('transcription failed', e);
     return json({ error: 'Transcription is busy right now. Your recording is still on screen; try again.', code: 'busy' }, 502);

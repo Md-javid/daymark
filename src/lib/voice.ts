@@ -1,18 +1,21 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api, ApiError } from './api';
-import { toWav } from './audio';
+import { encodeWav, splitAtPauses, toPcm } from './audio';
 import { useDictation } from './speech';
 
 export type VoiceState = 'idle' | 'recording' | 'transcribing';
-const MAX_SECONDS = 100;
+const MAX_SECONDS = 120;
 
 /**
  * One voice input for the whole app.
- * server mode: record audio and transcribe it with Gemini through Netlify AI Gateway (accurate, every browser).
- * browser mode: the browser's own speech recognition (used when the server has no voice model connected).
+ *
+ * server mode: audio is recorded, cut at natural pauses into short pieces, and transcribed in
+ * parallel by Gemini through Netlify AI Gateway (accurate, every browser). While you speak, the
+ * browser's own listening shows a live preview, and its text is kept as a backup in case the
+ * server cannot be reached.
+ * browser mode: only the browser's own listening (used when no voice model is connected).
  */
 export function useVoice(serverMode: boolean, onText: (text: string) => void) {
-  const dict = useDictation(onText);
   const [state, setState] = useState<VoiceState>('idle');
   const [seconds, setSeconds] = useState(0);
   const [level, setLevel] = useState(0);
@@ -21,14 +24,19 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
   const [fellBack, setFellBack] = useState(false);
   const cb = useRef(onText);
   cb.current = onText;
+  const useServer = serverMode && !fellBack && typeof MediaRecorder !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+  const serverRef = useRef(useServer);
+  serverRef.current = useServer;
+  const backup = useRef<string[]>([]);
+  const dict = useDictation((t) => (serverRef.current ? backup.current.push(t) : cb.current(t)));
+
   const rec = useRef<MediaRecorder | null>(null);
   const chunks = useRef<Blob[]>([]);
   const stream = useRef<MediaStream | null>(null);
   const timer = useRef<ReturnType<typeof setInterval> | null>(null);
   const audioCtx = useRef<AudioContext | null>(null);
-  const wav = useRef<Blob | null>(null);
-
-  const useServer = serverMode && !fellBack && typeof MediaRecorder !== 'undefined' && Boolean(navigator.mediaDevices?.getUserMedia);
+  const pieces = useRef<Blob[]>([]);
+  const results = useRef<(string | null)[]>([]);
 
   const cleanup = useCallback(() => {
     if (timer.current) clearInterval(timer.current);
@@ -41,34 +49,61 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
   }, []);
   useEffect(() => () => cleanup(), [cleanup]);
 
-  const send = useCallback(
-    async (blob: Blob) => {
-      setState('transcribing');
-      setError('');
-      setRetryable(false);
-      try {
-        const { text } = await api.transcribe(blob);
-        wav.current = null;
-        if (text) cb.current(text);
-      } catch (e) {
-        if (e instanceof ApiError && e.code === 'voice_unavailable') {
-          setFellBack(true);
-          setError('Server voice is not connected, so Speak will use your browser’s listening. Press Speak again.');
-          wav.current = null;
-        } else {
-          setError(e instanceof ApiError ? e.message : 'The recording could not be sent. Check your connection and try again.');
-          setRetryable(e instanceof ApiError ? e.code !== 'no_speech' : true);
-          if (e instanceof ApiError && e.code === 'no_speech') wav.current = null;
+  /** Send every piece that has no transcript yet, all at once. */
+  const send = useCallback(async () => {
+    setState('transcribing');
+    setError('');
+    setRetryable(false);
+    let unavailable = false;
+    let lastError = '';
+    let noSpeech = 0;
+    await Promise.all(
+      pieces.current.map(async (blob, i) => {
+        if (results.current[i] !== null) return;
+        try {
+          const { text } = await api.transcribe(blob);
+          results.current[i] = text;
+        } catch (e) {
+          if (e instanceof ApiError && e.code === 'voice_unavailable') unavailable = true;
+          else if (e instanceof ApiError && e.code === 'no_speech') {
+            results.current[i] = '';
+            noSpeech++;
+          } else lastError = e instanceof ApiError ? e.message : 'The recording could not be sent. Check your connection and try again.';
         }
-      } finally {
-        setState('idle');
+      }),
+    );
+    const missing = results.current.some((r) => r === null);
+    if (unavailable) {
+      setFellBack(true);
+      setError('Server voice is not connected, so Speak will use your browser’s listening. Press Speak again.');
+    } else if (missing) {
+      // Show what the server did manage, plus the browser's backup text if nothing came through.
+      const done = results.current.filter(Boolean).join(' ').trim();
+      const fallback = backup.current.join(' ').trim();
+      if (!done && fallback) {
+        cb.current(fallback);
+        setError('Server transcription was unreachable, so this is your browser’s transcript. Check it before saving.');
+        pieces.current = [];
+        results.current = [];
+      } else {
+        if (done) cb.current(done);
+        setError(lastError || 'Part of the recording could not be transcribed.');
+        setRetryable(true);
+        results.current = results.current.map((r) => (r ? '' : null)); // do not insert finished parts twice
       }
-    },
-    [],
-  );
+    } else {
+      const text = results.current.filter(Boolean).join(' ').trim();
+      if (text) cb.current(text);
+      else if (noSpeech) setError('I could not hear any speech in that recording. Try again a little closer to the mic.');
+      pieces.current = [];
+      results.current = [];
+    }
+    setState('idle');
+  }, []);
 
   const stop = useCallback(() => {
-    if (!useServer) return dict.stop();
+    dict.stop();
+    if (!useServer) return;
     if (rec.current && rec.current.state !== 'inactive') rec.current.stop();
   }, [useServer, dict]);
 
@@ -84,6 +119,7 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
       const type = ['audio/webm;codecs=opus', 'audio/mp4', 'audio/webm', 'audio/ogg'].find((t) => MediaRecorder.isTypeSupported(t));
       const r = new MediaRecorder(media, type ? { mimeType: type } : undefined);
       chunks.current = [];
+      backup.current = [];
       r.ondataavailable = (e) => e.data.size && chunks.current.push(e.data);
       r.onstop = async () => {
         const mime = r.mimeType || 'audio/webm';
@@ -97,17 +133,24 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
         }
         setState('transcribing');
         try {
-          wav.current = await toWav(raw);
+          const parts = splitAtPauses(await toPcm(raw));
+          pieces.current = parts.map(encodeWav);
+          results.current = parts.map(() => null);
         } catch {
           setState('idle');
           setError('This browser could not process the recording. Type it instead.');
           return;
         }
-        await send(wav.current);
+        await send();
       };
       rec.current = r;
       r.start(250);
-      // level meter
+      // Live preview: the browser's own listening runs alongside and is only shown, not inserted.
+      try {
+        dict.start();
+      } catch {
+        /* the preview is optional */
+      }
       const AC = window.AudioContext ?? (window as unknown as { webkitAudioContext: typeof AudioContext }).webkitAudioContext;
       const ctx = new AC();
       audioCtx.current = ctx;
@@ -141,7 +184,7 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
   }, [useServer, dict, state, cleanup, send, stop]);
 
   const retry = useCallback(() => {
-    if (wav.current) void send(wav.current);
+    if (pieces.current.length) void send();
   }, [send]);
 
   if (!useServer)
@@ -158,5 +201,17 @@ export function useVoice(serverMode: boolean, onText: (text: string) => void) {
       retry,
       mode: 'browser' as const,
     };
-  return { supported: true, state, seconds, level, interim: '', error, retryable, start: () => void start(), stop, retry, mode: 'server' as const };
+  return {
+    supported: true,
+    state,
+    seconds,
+    level,
+    interim: state === 'recording' ? dict.interim : '',
+    error,
+    retryable,
+    start: () => void start(),
+    stop,
+    retry,
+    mode: 'server' as const,
+  };
 }
